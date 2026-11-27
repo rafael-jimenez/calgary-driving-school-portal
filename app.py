@@ -13,6 +13,16 @@ def get_db_connection():
     return psycopg2.connect(os.environ.get("DATABASE_URL"))
 
 
+def format_balance_display(raw_balance):
+    """Return (amount_owed_text, status_note) so overpayments show as credit."""
+    val = float(raw_balance or 0.0)
+    if val > 0:
+        return f"${val:.2f}", "Balance due"
+    if val < 0:
+        return "$0.00", f"${abs(val):.2f} credit"
+    return "$0.00", "Settled"
+
+
 def load_dashboard_data(cur):
     """Load dropdown options, active lessons, and report views from PostgreSQL."""
     cur.execute("SELECT customer_id, first_name || ' ' || last_name FROM Customers ORDER BY first_name;")
@@ -46,7 +56,20 @@ def load_dashboard_data(cur):
         FROM vw_customeraccountbalances
         ORDER BY amount_outstanding DESC, customer_name;
     """)
-    report_customers = cur.fetchall()
+    raw_customers = cur.fetchall()
+    report_customers = []
+    for row in raw_customers:
+        owed_text, note_text = format_balance_display(row[3])
+        report_customers.append((
+            row[0],       # customer_id
+            row[1],       # customer_name
+            row[2],       # customer_status_code
+            row[3],       # raw amount_outstanding
+            row[4],       # email_address
+            row[5],       # phone_number
+            owed_text,    # formatted amount owed ($0.00 if <= 0)
+            note_text,    # "Balance due", "$75.00 credit", or "Settled"
+        ))
 
     cur.execute("""
         SELECT vehicle_id, vehicle_details, total_lessons_booked
@@ -156,13 +179,25 @@ def index():
                 )
                 msg = f"Lesson #{request.form['lesson_id']} deleted."
 
-            # 6. Delete a customer record
+            # 6. Delete a customer record (respects RESTRICT on payments/lessons)
             elif action == "delete_customer":
-                cur.execute(
-                    "DELETE FROM Customers WHERE customer_id = %s;",
-                    (request.form["customer_id"],),
-                )
-                msg = f"Student #{request.form['customer_id']} deleted."
+                customer_id = request.form["customer_id"]
+                cur.execute("SELECT first_name || ' ' || last_name, amount_outstanding FROM Customers WHERE customer_id = %s;", (customer_id,))
+                cust_info = cur.fetchone()
+                cur.execute("DELETE FROM Customers WHERE customer_id = %s;", (customer_id,))
+                name_label = cust_info[0] if cust_info else f"#{customer_id}"
+                msg = f"Student {name_label} deleted."
+
+            # 7. Delete a customer along with their payment and lesson history (for test cleanup in UI)
+            elif action == "delete_customer_and_history":
+                customer_id = request.form["customer_id"]
+                cur.execute("SELECT first_name || ' ' || last_name FROM Customers WHERE customer_id = %s;", (customer_id,))
+                cust_info = cur.fetchone()
+                cur.execute("DELETE FROM Customer_Payments WHERE customer_id = %s;", (customer_id,))
+                cur.execute("DELETE FROM Lessons WHERE customer_id = %s;", (customer_id,))
+                cur.execute("DELETE FROM Customers WHERE customer_id = %s;", (customer_id,))
+                name_label = cust_info[0] if cust_info else f"#{customer_id}"
+                msg = f"Student {name_label} and their payment/lesson history were removed."
 
             conn.commit()
             cur.close()
@@ -189,8 +224,8 @@ def index():
         pg_msg = db_err.pgerror or str(db_err)
         if "violates RESTRICT setting of foreign key constraint" in pg_msg:
             error_message = (
-                "Cannot delete this record because other records (such as payments or lessons) "
-                "still reference it to protect history."
+                "Cannot delete this student directly because they have payment or lesson records on file "
+                "(protected by foreign key history rules). Use 'Delete + History' if you are removing a test account."
             )
         elif "Scheduling conflict:" in pg_msg:
             error_message = (
@@ -263,6 +298,8 @@ def index():
             .btn-dark:hover { background: #212529; }
             .btn-red { background: #c92a2a; padding: 6px 10px; font-size: 11px; margin-top: 0; width: auto; }
             .btn-red:hover { background: #a61e4d; }
+            .btn-outline-red { background: #fff5f5; color: #c92a2a; border: 1px solid #ffc9c9; padding: 6px 8px; font-size: 11px; margin-top: 0; width: auto; }
+            .btn-outline-red:hover { background: #ffe3e3; }
             .btn-yellow { background: #f59f00; padding: 6px 10px; font-size: 11px; margin-top: 0; width: auto; color: white; }
             
             .table-box { background: white; padding: 20px; border-radius: 8px; box-shadow: 0 1px 3px rgba(0,0,0,0.1); border: 1px solid #dee2e6; margin-bottom: 30px; }
@@ -272,6 +309,8 @@ def index():
             td { padding: 10px; border-bottom: 1px solid #e9ecef; font-size: 13px; color: #212529; }
             tr:hover { background: #f8f9fa; }
             
+            .sub-note { display: block; font-size: 11px; color: #6c757d; margin-top: 2px; }
+            .credit-note { display: block; font-size: 11px; color: #2b8a3e; margin-top: 2px; }
             .inline-form { display: inline-flex; gap: 5px; align-items: center; }
         </style>
         <script>
@@ -294,6 +333,10 @@ def index():
             
             function confirmDelete(name) {
                 return confirm("Are you sure you want to delete " + name + "?");
+            }
+
+            function confirmDeleteWithHistory(name) {
+                return confirm("Remove " + name + " AND all of their payment and lesson records? This cannot be undone.");
             }
         </script>
     </head>
@@ -469,10 +512,10 @@ def index():
                             <th>ID</th>
                             <th>Student Name</th>
                             <th>Status</th>
-                            <th>Outstanding Balance</th>
+                            <th>Amount Owed</th>
                             <th>Email</th>
                             <th>Phone</th>
-                            <th>Action</th>
+                            <th>Actions</th>
                         </tr>
                     </thead>
                     <tbody>
@@ -481,15 +524,25 @@ def index():
                             <td>{{ c[0] }}</td>
                             <td><strong>{{ c[1] }}</strong></td>
                             <td>{{ c[2] }}</td>
-                            <td>${{ c[3] }}</td>
+                            <td>
+                                <strong>{{ c[6] }}</strong>
+                                <span class="{% if 'credit' in c[7] %}credit-note{% else %}sub-note{% endif %}">{{ c[7] }}</span>
+                            </td>
                             <td>{{ c[4] }}</td>
                             <td>{{ c[5] }}</td>
                             <td>
-                                <form method="POST" onsubmit="return confirmDelete('{{ c[1] }}');" style="display:inline;">
-                                    <input type="hidden" name="action" value="delete_customer">
-                                    <input type="hidden" name="customer_id" value="{{ c[0] }}">
-                                    <button type="submit" class="btn-red">Delete Student</button>
-                                </form>
+                                <div class="inline-form">
+                                    <form method="POST" onsubmit="return confirmDelete('{{ c[1] }}');" style="display:inline;">
+                                        <input type="hidden" name="action" value="delete_customer">
+                                        <input type="hidden" name="customer_id" value="{{ c[0] }}">
+                                        <button type="submit" class="btn-red">Delete Student</button>
+                                    </form>
+                                    <form method="POST" onsubmit="return confirmDeleteWithHistory('{{ c[1] }}');" style="display:inline;">
+                                        <input type="hidden" name="action" value="delete_customer_and_history">
+                                        <input type="hidden" name="customer_id" value="{{ c[0] }}">
+                                        <button type="submit" class="btn-outline-red">Delete + History</button>
+                                    </form>
+                                </div>
                             </td>
                         </tr>
                         {% endfor %}
@@ -517,10 +570,17 @@ def index():
                 <div class="table-box">
                     <h3>2. Student Balances</h3>
                     <table>
-                        <thead><tr><th>Student</th><th>Outstanding</th><th>Phone</th></tr></thead>
+                        <thead><tr><th>Student</th><th>Amount Owed</th><th>Phone</th></tr></thead>
                         <tbody>
                             {% for c in report_customers %}
-                            <tr><td>{{ c[1] }}</td><td><strong>${{ c[3] }}</strong></td><td>{{ c[5] }}</td></tr>
+                            <tr>
+                                <td>{{ c[1] }}</td>
+                                <td>
+                                    <strong>{{ c[6] }}</strong>
+                                    <span class="{% if 'credit' in c[7] %}credit-note{% else %}sub-note{% endif %}">{{ c[7] }}</span>
+                                </td>
+                                <td>{{ c[5] }}</td>
+                            </tr>
                             {% endfor %}
                         </tbody>
                     </table>
