@@ -73,8 +73,8 @@ def index():
     """Handle CRUD actions and render the receptionist dashboard and reports."""
     conn = None
     cur = None
-    error_message = request.args.get("error")
-    success_message = request.args.get("success")
+    error_message = None
+    success_message = request.args.get("success") if request.method == "GET" else None
 
     customers = staff_list = vehicles = payment_methods = lesson_statuses = []
     lessons = report_instructors = report_customers = report_vehicles = []
@@ -185,6 +185,7 @@ def index():
     except psycopg2.Error as db_err:
         if conn:
             conn.rollback()
+        success_message = None
         pg_msg = db_err.pgerror or str(db_err)
         if "violates RESTRICT setting of foreign key constraint" in pg_msg:
             error_message = (
@@ -198,7 +199,6 @@ def index():
         else:
             error_message = f"Database error: {pg_msg}"
 
-        # Reload dashboard data on a fresh cursor so tables never appear blank after an error
         try:
             if conn and not conn.closed:
                 reload_cur = conn.cursor()
@@ -313,12 +313,10 @@ def index():
                 <p>Manage student bookings, process payments, update statuses, and view real-time fleet analytics.</p>
             </div>
 
-            {% if success_message %}
-            <div class="alert-success">{{ success_message }}</div>
-            {% endif %}
-
             {% if error_message %}
             <div class="alert-error">{{ error_message }}</div>
+            {% elif success_message %}
+            <div class="alert-success">{{ success_message }}</div>
             {% endif %}
 
             <!-- INSERT FORMS -->
