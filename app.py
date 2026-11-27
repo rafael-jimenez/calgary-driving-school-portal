@@ -6,136 +6,157 @@ from dotenv import load_dotenv
 load_dotenv()
 app = Flask(__name__)
 
+
 def get_db_connection():
-    return psycopg2.connect(os.environ.get('DATABASE_URL'))
+    """Create and return a new connection to the PostgreSQL database."""
+    return psycopg2.connect(os.environ.get("DATABASE_URL"))
 
-@app.route('/', methods=['GET', 'POST'])
+
+@app.route("/", methods=["GET", "POST"])
 def index():
-    conn = get_db_connection()
-    cur = conn.cursor()
-    
-    if request.method == 'POST':
-        action = request.form.get('action')
-        
-        # 1. Book a Lesson (Insert)
-        if action == 'book_lesson':
-            cur.execute(
-                "CALL sp_BookLesson(%s, %s, %s, %s, %s, %s, %s);",
-                (
-                    request.form['customer_id'],
-                    request.form['staff_id'],
-                    request.form['vehicle_id'],
-                    request.form['lesson_date'],
-                    request.form['lesson_time'],
-                    request.form['price'],
-                    request.form['details']
+    """Handle CRUD actions and render the receptionist dashboard and reports."""
+    conn = None
+    cur = None
+    error_message = None
+
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+
+        if request.method == "POST":
+            action = request.form.get("action")
+
+            # 1. Book a lesson using stored procedure (validates conflicts & triggers balance sync)
+            if action == "book_lesson":
+                cur.execute(
+                    "CALL sp_booklesson(%s, %s, %s, %s, %s, %s, %s);",
+                    (
+                        request.form["customer_id"],
+                        request.form["staff_id"],
+                        request.form["vehicle_id"],
+                        request.form["lesson_date"],
+                        request.form["lesson_time"],
+                        request.form["price"],
+                        request.form["details"],
+                    ),
                 )
-            )
-            
-        # 2. Record a Payment (Insert)
-        elif action == 'record_payment':
-            cur.execute(
-                "CALL sp_RecordPayment(%s, %s, %s, %s);",
-                (
-                    request.form['customer_id'],
-                    request.form['payment_method_code'],
-                    request.form['amount_payment'],
-                    request.form['details']
+
+            # 2. Record a student payment using stored procedure (triggers balance sync)
+            elif action == "record_payment":
+                cur.execute(
+                    "CALL sp_recordpayment(%s, %s, %s, %s);",
+                    (
+                        request.form["customer_id"],
+                        request.form["payment_method_code"],
+                        request.form["amount_payment"],
+                        request.form["details"],
+                    ),
                 )
-            )
 
-        # 3. Register New Student (Insert)
-        elif action == 'add_customer':
-            cur.execute(
-                """
-                INSERT INTO Customers (first_name, last_name, customer_status_code, date_became_customer, date_of_birth, email_address, phone_number, amount_outstanding)
-                VALUES (%s, %s, 'ACTIVE', CURRENT_DATE, %s, %s, %s, 0.00);
-                """,
-                (
-                    request.form['first_name'],
-                    request.form['last_name'],
-                    request.form['dob'],
-                    request.form['email'],
-                    request.form['phone']
+            # 3. Register a new student account
+            elif action == "add_customer":
+                cur.execute(
+                    """
+                    INSERT INTO Customers (
+                        first_name, last_name, customer_status_code,
+                        date_became_customer, date_of_birth, email_address,
+                        phone_number, amount_outstanding
+                    )
+                    VALUES (%s, %s, 'ACTIVE', CURRENT_DATE, %s, %s, %s, 0.00);
+                    """,
+                    (
+                        request.form["first_name"],
+                        request.form["last_name"],
+                        request.form["dob"],
+                        request.form["email"],
+                        request.form["phone"],
+                    ),
                 )
-            )
 
-        # 4. Update Lesson Status (Update)
-        elif action == 'update_lesson_status':
-            cur.execute(
-                "UPDATE Lessons SET lesson_status_code = %s WHERE lesson_id = %s;",
-                (
-                    request.form['lesson_status_code'],
-                    request.form['lesson_id']
+            # 4. Update an existing lesson's status
+            elif action == "update_lesson_status":
+                cur.execute(
+                    "UPDATE Lessons SET lesson_status_code = %s WHERE lesson_id = %s;",
+                    (
+                        request.form["lesson_status_code"],
+                        request.form["lesson_id"],
+                    ),
                 )
-            )
 
-        # 5. Delete Lesson (Delete)
-        elif action == 'delete_lesson':
-            cur.execute(
-                "DELETE FROM Lessons WHERE lesson_id = %s;",
-                (request.form['lesson_id'],)
-            )
+            # 5. Delete a lesson record
+            elif action == "delete_lesson":
+                cur.execute(
+                    "DELETE FROM Lessons WHERE lesson_id = %s;",
+                    (request.form["lesson_id"],),
+                )
 
-        # 6. Delete Customer (Delete)
-        elif action == 'delete_customer':
-            cur.execute(
-                "DELETE FROM Customers WHERE customer_id = %s;",
-                (request.form['customer_id'],)
-            )
+            # 6. Delete a customer record
+            elif action == "delete_customer":
+                cur.execute(
+                    "DELETE FROM Customers WHERE customer_id = %s;",
+                    (request.form["customer_id"],),
+                )
 
-        conn.commit()
-        cur.close()
-        conn.close()
-        return redirect(url_for('index'))
+            conn.commit()
+            cur.close()
+            conn.close()
+            return redirect(url_for("index"))
 
-    # Fetch data for dropdowns and tables
-    cur.execute("SELECT customer_id, first_name || ' ' || last_name FROM Customers ORDER BY first_name;")
-    customers = cur.fetchall()
-    
-    cur.execute("SELECT staff_id, first_name || ' ' || last_name FROM Staff ORDER BY first_name;")
-    staff_list = cur.fetchall()
-    
-    cur.execute("SELECT vehicle_id, vehicle_details FROM Vehicles;")
-    vehicles = cur.fetchall()
+        # Fetch reference and entity lists for form dropdowns
+        cur.execute("SELECT customer_id, first_name || ' ' || last_name FROM Customers ORDER BY first_name;")
+        customers = cur.fetchall()
 
-    cur.execute("SELECT payment_method_code, payment_method_description FROM Ref_Payment_Methods;")
-    payment_methods = cur.fetchall()
+        cur.execute("SELECT staff_id, first_name || ' ' || last_name FROM Staff ORDER BY first_name;")
+        staff_list = cur.fetchall()
 
-    cur.execute("SELECT lesson_status_code, lesson_status_description FROM Ref_Lesson_Status;")
-    lesson_statuses = cur.fetchall()
+        cur.execute("SELECT vehicle_id, vehicle_details FROM Vehicles ORDER BY vehicle_id;")
+        vehicles = cur.fetchall()
 
-    cur.execute("SELECT * FROM vw_ActiveLessons ORDER BY lesson_id DESC;")
-    lessons = cur.fetchall()
+        cur.execute("SELECT payment_method_code, payment_method_description FROM Ref_Payment_Methods;")
+        payment_methods = cur.fetchall()
 
-    cur.execute("""
-        SELECT s.staff_id, s.first_name || ' ' || s.last_name AS instructor_name, 
-               COUNT(l.lesson_id) AS total_lessons_taught, 
-               COALESCE(SUM(l.price), 0.00) AS total_revenue_generated 
-        FROM Staff s 
-        LEFT JOIN Lessons l ON s.staff_id = l.staff_id AND l.lesson_status_code = 'COMPLETED' 
-        GROUP BY s.staff_id, s.first_name, s.last_name;
-    """)
-    report_instructors = cur.fetchall()
+        cur.execute("SELECT lesson_status_code, lesson_status_description FROM Ref_Lesson_Status;")
+        lesson_statuses = cur.fetchall()
 
-    cur.execute("""
-        SELECT customer_id, first_name || ' ' || last_name AS customer_name, 
-               customer_status_code, amount_outstanding, email_address, phone_number
-        FROM Customers ORDER BY amount_outstanding DESC;
-    """)
-    report_customers = cur.fetchall()
+        # Fetch active/scheduled lessons from database view
+        cur.execute("SELECT * FROM vw_activelessons ORDER BY lesson_id DESC;")
+        lessons = cur.fetchall()
 
-    cur.execute("""
-        SELECT v.vehicle_id, v.vehicle_details, COUNT(l.lesson_id) AS total_bookings 
-        FROM Vehicles v 
-        LEFT JOIN Lessons l ON v.vehicle_id = l.vehicle_id 
-        GROUP BY v.vehicle_id, v.vehicle_details ORDER BY total_bookings DESC;
-    """)
-    report_vehicles = cur.fetchall()
-    
-    cur.close()
-    conn.close()
-    
+        # Fetch analytical reports via database views (keeps JOINs inside views)
+        cur.execute("""
+            SELECT staff_id, instructor_name, total_lessons_taught, total_revenue_generated
+            FROM vw_instructorrevenue
+            ORDER BY total_revenue_generated DESC, instructor_name;
+        """)
+        report_instructors = cur.fetchall()
+
+        cur.execute("""
+            SELECT customer_id, customer_name, customer_status_code,
+                   amount_outstanding, email_address, phone_number
+            FROM vw_customeraccountbalances
+            ORDER BY amount_outstanding DESC, customer_name;
+        """)
+        report_customers = cur.fetchall()
+
+        cur.execute("""
+            SELECT vehicle_id, vehicle_details, total_lessons_booked
+            FROM vw_vehicleutilization
+            ORDER BY total_lessons_booked DESC, vehicle_id;
+        """)
+        report_vehicles = cur.fetchall()
+
+    except psycopg2.Error as db_err:
+        if conn:
+            conn.rollback()
+        error_message = f"Database error: {db_err.pgerror or str(db_err)}"
+        customers = staff_list = vehicles = payment_methods = lesson_statuses = []
+        lessons = report_instructors = report_customers = report_vehicles = []
+    finally:
+        if cur:
+            cur.close()
+        if conn:
+            conn.close()
+
     html = """
     <!DOCTYPE html>
     <html lang="en">
@@ -156,6 +177,8 @@ def index():
             .top-bar { margin-bottom: 25px; }
             .top-bar h1 { font-size: 24px; color: #212529; }
             .top-bar p { font-size: 13px; color: #6c757d; }
+
+            .alert-error { background: #ffe3e3; color: #c92a2a; border: 1px solid #ffa8a8; padding: 12px 16px; border-radius: 6px; margin-bottom: 20px; font-size: 13px; font-weight: 500; }
             
             .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 20px; margin-bottom: 30px; }
             .box { background: white; padding: 20px; border-radius: 8px; box-shadow: 0 1px 3px rgba(0,0,0,0.1); border: 1px solid #dee2e6; }
@@ -182,7 +205,6 @@ def index():
             th { background: #f1f3f5; color: #495057; font-size: 11px; text-transform: uppercase; padding: 10px; border-bottom: 2px solid #dee2e6; }
             td { padding: 10px; border-bottom: 1px solid #e9ecef; font-size: 13px; color: #212529; }
             tr:hover { background: #f8f9fa; }
-            .badge { padding: 3px 8px; border-radius: 10px; font-size: 11px; font-weight: 600; background: #ebfbee; color: #2b8a3e; }
             
             .inline-form { display: inline-flex; gap: 5px; align-items: center; }
         </style>
@@ -224,6 +246,10 @@ def index():
                 <h1>Receptionist Management Dashboard</h1>
                 <p>Manage student bookings, process payments, update statuses, and view real-time fleet analytics.</p>
             </div>
+
+            {% if error_message %}
+            <div class="alert-error">{{ error_message }}</div>
+            {% endif %}
 
             <!-- INSERT FORMS -->
             <div class="grid-3">
@@ -341,7 +367,6 @@ def index():
                             <td>{{ l[3] }}</td>
                             <td>{{ l[4] }} @ {{ l[5] }}</td>
                             <td>
-                                <!-- UPDATE STATUS FORM -->
                                 <form method="POST" class="inline-form">
                                     <input type="hidden" name="action" value="update_lesson_status">
                                     <input type="hidden" name="lesson_id" value="{{ l[0] }}">
@@ -355,7 +380,6 @@ def index():
                             </td>
                             <td>${{ l[7] }}</td>
                             <td>
-                                <!-- DELETE LESSON FORM -->
                                 <form method="POST" onsubmit="return confirmDelete('Lesson #{{ l[0] }}');" style="display:inline;">
                                     <input type="hidden" name="action" value="delete_lesson">
                                     <input type="hidden" name="lesson_id" value="{{ l[0] }}">
@@ -454,17 +478,19 @@ def index():
     </html>
     """
     return render_template_string(
-        html, 
-        customers=customers, 
-        staff_list=staff_list, 
-        vehicles=vehicles, 
-        payment_methods=payment_methods, 
+        html,
+        error_message=error_message,
+        customers=customers,
+        staff_list=staff_list,
+        vehicles=vehicles,
+        payment_methods=payment_methods,
         lesson_statuses=lesson_statuses,
-        lessons=lessons, 
-        report_instructors=report_instructors, 
-        report_customers=report_customers, 
-        report_vehicles=report_vehicles
+        lessons=lessons,
+        report_instructors=report_instructors,
+        report_customers=report_customers,
+        report_vehicles=report_vehicles,
     )
 
-if __name__ == '__main__':
+
+if __name__ == "__main__":
     app.run(debug=True)
