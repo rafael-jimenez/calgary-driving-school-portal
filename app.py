@@ -1,4 +1,5 @@
 import os
+from urllib.parse import urlencode
 from flask import Flask, render_template_string, request, redirect, url_for
 import psycopg2
 from dotenv import load_dotenv
@@ -12,12 +13,71 @@ def get_db_connection():
     return psycopg2.connect(os.environ.get("DATABASE_URL"))
 
 
+def load_dashboard_data(cur):
+    """Load dropdown options, active lessons, and report views from PostgreSQL."""
+    cur.execute("SELECT customer_id, first_name || ' ' || last_name FROM Customers ORDER BY first_name;")
+    customers = cur.fetchall()
+
+    cur.execute("SELECT staff_id, first_name || ' ' || last_name FROM Staff ORDER BY first_name;")
+    staff_list = cur.fetchall()
+
+    cur.execute("SELECT vehicle_id, vehicle_details FROM Vehicles ORDER BY vehicle_id;")
+    vehicles = cur.fetchall()
+
+    cur.execute("SELECT payment_method_code, payment_method_description FROM Ref_Payment_Methods;")
+    payment_methods = cur.fetchall()
+
+    cur.execute("SELECT lesson_status_code, lesson_status_description FROM Ref_Lesson_Status;")
+    lesson_statuses = cur.fetchall()
+
+    cur.execute("SELECT * FROM vw_activelessons ORDER BY lesson_id DESC;")
+    lessons = cur.fetchall()
+
+    cur.execute("""
+        SELECT staff_id, instructor_name, total_lessons_taught, total_revenue_generated
+        FROM vw_instructorrevenue
+        ORDER BY total_revenue_generated DESC, instructor_name;
+    """)
+    report_instructors = cur.fetchall()
+
+    cur.execute("""
+        SELECT customer_id, customer_name, customer_status_code,
+               amount_outstanding, email_address, phone_number
+        FROM vw_customeraccountbalances
+        ORDER BY amount_outstanding DESC, customer_name;
+    """)
+    report_customers = cur.fetchall()
+
+    cur.execute("""
+        SELECT vehicle_id, vehicle_details, total_lessons_booked
+        FROM vw_vehicleutilization
+        ORDER BY total_lessons_booked DESC, vehicle_id;
+    """)
+    report_vehicles = cur.fetchall()
+
+    return (
+        customers,
+        staff_list,
+        vehicles,
+        payment_methods,
+        lesson_statuses,
+        lessons,
+        report_instructors,
+        report_customers,
+        report_vehicles,
+    )
+
+
 @app.route("/", methods=["GET", "POST"])
 def index():
     """Handle CRUD actions and render the receptionist dashboard and reports."""
     conn = None
     cur = None
-    error_message = None
+    error_message = request.args.get("error")
+    success_message = request.args.get("success")
+
+    customers = staff_list = vehicles = payment_methods = lesson_statuses = []
+    lessons = report_instructors = report_customers = report_vehicles = []
 
     try:
         conn = get_db_connection()
@@ -25,6 +85,7 @@ def index():
 
         if request.method == "POST":
             action = request.form.get("action")
+            msg = None
 
             # 1. Book a lesson using stored procedure (validates conflicts & triggers balance sync)
             if action == "book_lesson":
@@ -40,6 +101,7 @@ def index():
                         request.form["details"],
                     ),
                 )
+                msg = "Lesson booked and customer balance updated."
 
             # 2. Record a student payment using stored procedure (triggers balance sync)
             elif action == "record_payment":
@@ -52,6 +114,7 @@ def index():
                         request.form["details"],
                     ),
                 )
+                msg = "Payment recorded and customer balance updated."
 
             # 3. Register a new student account
             elif action == "add_customer":
@@ -72,6 +135,7 @@ def index():
                         request.form["phone"],
                     ),
                 )
+                msg = f"Student {request.form['first_name']} {request.form['last_name']} added."
 
             # 4. Update an existing lesson's status
             elif action == "update_lesson_status":
@@ -82,6 +146,7 @@ def index():
                         request.form["lesson_id"],
                     ),
                 )
+                msg = f"Lesson #{request.form['lesson_id']} status updated to {request.form['lesson_status_code']}."
 
             # 5. Delete a lesson record
             elif action == "delete_lesson":
@@ -89,6 +154,7 @@ def index():
                     "DELETE FROM Lessons WHERE lesson_id = %s;",
                     (request.form["lesson_id"],),
                 )
+                msg = f"Lesson #{request.form['lesson_id']} deleted."
 
             # 6. Delete a customer record
             elif action == "delete_customer":
@@ -96,65 +162,64 @@ def index():
                     "DELETE FROM Customers WHERE customer_id = %s;",
                     (request.form["customer_id"],),
                 )
+                msg = f"Student #{request.form['customer_id']} deleted."
 
             conn.commit()
             cur.close()
             conn.close()
-            return redirect(url_for("index"))
+            query = urlencode({"success": msg}) if msg else ""
+            return redirect(url_for("index") + (f"?{query}" if query else ""))
 
-        # Fetch reference and entity lists for form dropdowns
-        cur.execute("SELECT customer_id, first_name || ' ' || last_name FROM Customers ORDER BY first_name;")
-        customers = cur.fetchall()
-
-        cur.execute("SELECT staff_id, first_name || ' ' || last_name FROM Staff ORDER BY first_name;")
-        staff_list = cur.fetchall()
-
-        cur.execute("SELECT vehicle_id, vehicle_details FROM Vehicles ORDER BY vehicle_id;")
-        vehicles = cur.fetchall()
-
-        cur.execute("SELECT payment_method_code, payment_method_description FROM Ref_Payment_Methods;")
-        payment_methods = cur.fetchall()
-
-        cur.execute("SELECT lesson_status_code, lesson_status_description FROM Ref_Lesson_Status;")
-        lesson_statuses = cur.fetchall()
-
-        # Fetch active/scheduled lessons from database view
-        cur.execute("SELECT * FROM vw_activelessons ORDER BY lesson_id DESC;")
-        lessons = cur.fetchall()
-
-        # Fetch analytical reports via database views (keeps JOINs inside views)
-        cur.execute("""
-            SELECT staff_id, instructor_name, total_lessons_taught, total_revenue_generated
-            FROM vw_instructorrevenue
-            ORDER BY total_revenue_generated DESC, instructor_name;
-        """)
-        report_instructors = cur.fetchall()
-
-        cur.execute("""
-            SELECT customer_id, customer_name, customer_status_code,
-                   amount_outstanding, email_address, phone_number
-            FROM vw_customeraccountbalances
-            ORDER BY amount_outstanding DESC, customer_name;
-        """)
-        report_customers = cur.fetchall()
-
-        cur.execute("""
-            SELECT vehicle_id, vehicle_details, total_lessons_booked
-            FROM vw_vehicleutilization
-            ORDER BY total_lessons_booked DESC, vehicle_id;
-        """)
-        report_vehicles = cur.fetchall()
+        (
+            customers,
+            staff_list,
+            vehicles,
+            payment_methods,
+            lesson_statuses,
+            lessons,
+            report_instructors,
+            report_customers,
+            report_vehicles,
+        ) = load_dashboard_data(cur)
 
     except psycopg2.Error as db_err:
         if conn:
             conn.rollback()
-        error_message = f"Database error: {db_err.pgerror or str(db_err)}"
-        customers = staff_list = vehicles = payment_methods = lesson_statuses = []
-        lessons = report_instructors = report_customers = report_vehicles = []
+        pg_msg = db_err.pgerror or str(db_err)
+        if "violates RESTRICT setting of foreign key constraint" in pg_msg:
+            error_message = (
+                "Cannot delete this record because other records (such as payments or lessons) "
+                "still reference it to protect history."
+            )
+        elif "Scheduling conflict:" in pg_msg:
+            error_message = (
+                "Scheduling conflict: the selected instructor or vehicle is already booked at that date and time."
+            )
+        else:
+            error_message = f"Database error: {pg_msg}"
+
+        # Reload dashboard data on a fresh cursor so tables never appear blank after an error
+        try:
+            if conn and not conn.closed:
+                reload_cur = conn.cursor()
+                (
+                    customers,
+                    staff_list,
+                    vehicles,
+                    payment_methods,
+                    lesson_statuses,
+                    lessons,
+                    report_instructors,
+                    report_customers,
+                    report_vehicles,
+                ) = load_dashboard_data(reload_cur)
+                reload_cur.close()
+        except psycopg2.Error:
+            pass
     finally:
-        if cur:
+        if cur and not cur.closed:
             cur.close()
-        if conn:
+        if conn and not conn.closed:
             conn.close()
 
     html = """
@@ -179,6 +244,7 @@ def index():
             .top-bar p { font-size: 13px; color: #6c757d; }
 
             .alert-error { background: #ffe3e3; color: #c92a2a; border: 1px solid #ffa8a8; padding: 12px 16px; border-radius: 6px; margin-bottom: 20px; font-size: 13px; font-weight: 500; }
+            .alert-success { background: #ebfbee; color: #2b8a3e; border: 1px solid #8ce99a; padding: 12px 16px; border-radius: 6px; margin-bottom: 20px; font-size: 13px; font-weight: 500; }
             
             .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 20px; margin-bottom: 30px; }
             .box { background: white; padding: 20px; border-radius: 8px; box-shadow: 0 1px 3px rgba(0,0,0,0.1); border: 1px solid #dee2e6; }
@@ -246,6 +312,10 @@ def index():
                 <h1>Receptionist Management Dashboard</h1>
                 <p>Manage student bookings, process payments, update statuses, and view real-time fleet analytics.</p>
             </div>
+
+            {% if success_message %}
+            <div class="alert-success">{{ success_message }}</div>
+            {% endif %}
 
             {% if error_message %}
             <div class="alert-error">{{ error_message }}</div>
@@ -480,6 +550,7 @@ def index():
     return render_template_string(
         html,
         error_message=error_message,
+        success_message=success_message,
         customers=customers,
         staff_list=staff_list,
         vehicles=vehicles,
